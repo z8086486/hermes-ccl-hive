@@ -77,6 +77,7 @@ with tempfile.TemporaryDirectory() as t, contextlib.chdir(t):
         raise AssertionError
     denied("delete", 403)
     assert role(secret)["admin"]
+    b.state.user["admin"] = True
     call("delete", b)
     try:
         call("restore", a)
@@ -85,6 +86,85 @@ with tempfile.TemporaryDirectory() as t, contextlib.chdir(t):
     else:
         raise AssertionError
     call("restore", b)
+
+    def batch(ids, op, actor):
+        return s.api("batch", dict(ids=ids, action=op, confirm=len(ids)), actor)
+
+    def refuse(ids, op, actor, status):
+        try:
+            batch(ids, op, actor)
+        except s.HTTPException as e:
+            assert e.status_code == status
+        else:
+            raise AssertionError
+
+    pair = [s.api("sync", dict(payload, local=str(i)), a) for i in range(2)]
+    refuse([pair[0], child], "delete", a, 403)
+    assert not s.trash(a)
+    assert batch(pair, "delete", a) == 2 and len(s.trash(a)) == 2
+    refuse(pair, "purge", a, 403)
+    assert batch(pair, "restore", a) == 2 and not s.trash(a)
+    refuse(pair, "purge", b, 404)
+    assert batch(pair, "delete", b) == 2 and len(s.trash(b)) == 2
+    assert batch(pair, "purge", b) == 2 and not s.trash(b)
+    call("delete")
+    call("purge", b, confirm=cid)
+    assert not s.api("sync", payload, a)
+    assert not s.trash(b)
+    assert "s" in s.listing(a)["purged"]
+    assert s.api("read", dict(id=child), b)
+    with contextlib.closing(s.db()) as d:
+        for table in ("msgs", "facts", "trash", "moderated"):
+            assert not d.execute(
+                f"select 1 from {table} where cid=?", (cid,)
+            ).fetchone()
+        assert not d.execute(
+            "select 1 from refs where instr(sources,?)", (cid,)
+        ).fetchone()
+    remaining = s.api(
+        "sync",
+        dict(
+            payload,
+            local="t",
+            messages=[
+                dict(
+                    role="user", body="가상 프로젝트 Demo77 검토는 수요일입니다.", ts=1
+                ),
+                dict(role="assistant", body="Demo77 and OtherOps", ts=2),
+                dict(role="user", body="OtherOps가 뭐였지?", ts=3),
+            ],
+        ),
+        a,
+    )
+    assert s.retrieve("가상 프로젝트는 언제 검토하지?")
+    assert not s.retrieve("OtherOps가 뭐였지?")
+    assert not s.retrieve("Demo77에서 거론된거 맞아?", {"demo77", "otherops"})
+    import asyncio
+
+    async def tokens():
+        for t in ("답변 [C", "CL 출처 · bad · 2]", "입니다.", None):
+            yield "data: " + json.dumps(
+                dict(
+                    choices=[
+                        dict(
+                            index=0,
+                            delta=dict(content=t),
+                            finish_reason="stop" if t is None else None,
+                        )
+                    ]
+                )
+            )
+
+    async def stream():
+        return "".join(
+            [
+                json.loads(line[6:])["choices"][0]["delta"]["content"]
+                async for line in s.cite_stream(tokens(), [dict(cid="ok", seq=1)])
+            ]
+        )
+
+    assert asyncio.run(stream()) == "답변 입니다.\n\n[CCL 검색 자료 · ok · 1]"
     s.profile(b, dict(name="second"))
-    denied("delete", 403)
+    b.state.user["admin"] = False
+    refuse([remaining], "delete", b, 403)
     print("PASS")
