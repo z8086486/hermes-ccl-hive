@@ -199,7 +199,7 @@ def action(op: str, body: dict, response: Response):
             if op == "history":
                 return items
             sid = body.get("id")
-            if not any(x["id"] == sid for x in items):
+            if not any(x["id"] == sid and x["state"] == "private" for x in items):
                 raise HTTPException(404)
             cid = sync_once(cfg, {}, sid)
             cfg["shared"].append(sid)
@@ -258,15 +258,47 @@ def history(cfg):
     with contextlib.closing(
         sqlite3.connect((home / "state.db").as_uri() + "?mode=ro", uri=True)
     ) as d:
-        shared = set(cfg["shared"])
-        return [
-            dict(id=sid, title=title or "제목 없는 대화", ts=ts)
-            for sid, title, ts in d.execute(
-                """select id,title,started_at from sessions s where started_at<? and exists (select 1 from messages where session_id=s.id and active=1 and role in ('user','assistant') and content is not null and _compressed_summary=0) order by started_at desc""",
-                (cfg["since"],),
+        sessions = d.execute(
+            "select id,title,started_at from sessions order by started_at desc"
+        ).fetchall()
+        if not sessions:
+            return []
+        remote = request("list", cfg=cfg)
+        mine = {x["local"]: x["id"] for x in remote["mine"]}
+        live = {x["id"] for x in remote["chats"]}
+        restorable = (
+            {x["id"] for x in request("trash", {}, cfg)}
+            if set(mine.values()) - live
+            else set()
+        )
+        items = []
+        for sid, title, ts in sessions:
+            cid = mine.get(sid)
+            if cid in live:
+                state = "shared"
+            elif cid in restorable:
+                state = "deleted"
+            elif cid:
+                state = "restricted"
+            elif not any(
+                content(row[0]).strip()
+                for row in d.execute(
+                    """select content from messages where session_id=? and active=1
+                and role in ('user','assistant') and content is not null and _compressed_summary=0""",
+                    (sid,),
+                )
+            ):
+                state = "empty"
+            elif ts >= cfg["since"] or sid in cfg["shared"]:
+                state = "pending"
+            else:
+                state = "private"
+            items.append(
+                dict(
+                    id=sid, title=title or "제목 없는 대화", ts=ts, state=state, cid=cid
+                )
             )
-            if sid not in shared
-        ]
+        return items
 
 
 def sync_once(cfg, seen, only=None):

@@ -87,9 +87,43 @@ with tempfile.TemporaryDirectory() as t:
     with patch.object(api, "request", return_value="cid") as send:
         api.sync_once(cfg, {})
         assert send.call_count == 1 and send.call_args.args[1]["local"] == "new"
-        assert api.history(cfg)[0]["id"] == "old"
+        with contextlib.closing(sqlite3.connect(profile / "state.db")) as db, db:
+            for sid in ("empty", "live", "deleted", "restricted"):
+                db.execute("insert into sessions values(?,?,0)", (sid, sid))
+        remote = {
+            "mine": [
+                {"local": s, "id": "c" + s} for s in ("live", "deleted", "restricted")
+            ],
+            "chats": [{"id": "clive"}],
+        }
+
+        def respond(op, *args, **kwargs):
+            return {"list": remote, "trash": [{"id": "cdeleted"}], "sync": "cid"}[op]
+
+        send.side_effect = respond
+        states = {x["id"]: x["state"] for x in api.action("history", {}, Response())}
+        assert states == dict(
+            old="private",
+            new="pending",
+            live="shared",
+            deleted="deleted",
+            restricted="restricted",
+            empty="empty",
+        )
+        for sid in states.keys() - {"old"}:
+            try:
+                api.action("share", {"id": sid}, Response())
+            except HTTPException as e:
+                assert e.status_code == 404
+            else:
+                raise AssertionError
         assert api.action("share", {"id": "old"}, Response()) == "cid"
-        assert not api.history(api.load())
+        remote["mine"].append({"local": "old", "id": "cid"})
+        remote["chats"].append({"id": "cid"})
+        assert (
+            next(x for x in api.history(api.load()) if x["id"] == "old")["state"]
+            == "shared"
+        )
     api.relay.shutdown()
     api.relay.server_close()
 print("Install and settings OK")

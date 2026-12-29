@@ -92,7 +92,7 @@ function Workspace({ctx,revision,settings}){
  const [busy,lock]=useState(false),[notice,say]=useState(''),[branch,setBranch]=useState(null)
  const anchor=useRef(null)
  const post=(op,body)=>ctx.rest('/'+op,{method:'POST',body,timeoutMs:55000})
- const history=useQuery({queryKey:['ccl',revision,'history'],queryFn:()=>post('history',{}),enabled:edit?.op==='history',retry:1,gcTime:0})
+ const history=useQuery({queryKey:['ccl',revision,'history'],queryFn:()=>post('history',{}),enabled:edit?.op==='history',refetchInterval:10000,retry:1,gcTime:0})
  const trash=useQuery({queryKey:['ccl',revision,'trash'],queryFn:()=>post('trash',{}),enabled:edit?.op==='trash',retry:1,gcTime:0})
  const list=useQuery({queryKey:['ccl',revision,'list'],queryFn:()=>ctx.rest('/list'),refetchInterval:10000,retry:1,gcTime:0})
  const data=list.data
@@ -141,9 +141,16 @@ function Workspace({ctx,revision,settings}){
  list.isError&&empty('CCL 서버에 연결하지 못했습니다. 서버 연결을 확인하세요.'),
  notice&&h('div',{className:'edit',role:'status'},row(notice,branch&&btn('Chats에서 이어가기',async()=>{try{await host.openSession(branch.session,{expectHistory:true,awaitHydration:true})}catch{say('Chats에서 다음 제목을 열어 주세요. '+branch.title)}}),btn('닫기',()=>say(''),'plain'))),
  edit?.op==='history'?h('div',{className:'edit',style:{maxHeight:'55%',overflow:'auto'}},
- row(h('b',null,'기존 대화 공유'),btn('닫기',()=>setEdit(null))),small('이 기기에서 연결 전에 시작한 미공유 대화입니다.'),
- history.isError?empty('이 기기의 대화 목록을 불러오지 못했습니다.'):!history.data?empty('불러오는 중…'):!history.data.length?empty('공유할 이전 대화가 없습니다.'):
- history.data.map(t=>h('div',{key:t.id,style:{marginTop:12}},row(small(date(t.ts)),t.title,btn('선택',()=>setEdit({op:'share',id:t.id,title:'연구실 전체에 공유할까요?',value:t.title})))))):
+ row(h('b',null,'기존 대화 공유'),btn('새로고침',()=>history.refetch(),'plain',history.isFetching),btn('닫기',()=>setEdit(null))),
+ small('이 기기의 대화와 CCL 공유 상태입니다. 미공유 대화는 직접 선택한 경우에만 공유됩니다.'),
+ history.isError?empty('공유 상태를 확인하지 못했습니다. 서버 연결을 확인하고 새로고침하세요.'):!history.data?empty('불러오는 중…'):!history.data.length?empty('이 기기의 기본 프로필에 저장된 대화가 없습니다.'):
+ history.data.map(t=>h('div',{key:t.id,style:{padding:'12px 0',borderTop:'1px solid var(--line)',marginTop:6}},
+ row(h('div',{style:{flex:'1 1 180px',overflowWrap:'anywhere'}},t.title,small(date(t.ts))),
+ h('b',null,({private:'미공유',shared:'공유 중',deleted:'삭제됨',restricted:'관리자 삭제',pending:'동기화 대기',empty:'빈 대화'})[t.state]||'업데이트 필요'),
+ t.state==='private'?btn('공유하기',()=>setEdit({op:'share',id:t.id,title:'연구실 전체에 공유할까요?',value:t.title}),'on'):
+ t.state==='shared'?btn('공유 대화 보기',()=>{reset();setMode(0);list.refetch();open(t.cid)}):
+ t.state==='deleted'?btn('복원하기',()=>setEdit({op:'restore',id:t.cid,title:'다시 공유할까요?',value:t.title})):
+ small(({restricted:'관리자만 복원할 수 있습니다.',empty:'공유할 질문이나 답변이 없습니다.',pending:'자동 공유 상태를 확인 중입니다.'})[t.state]||'게이트웨이를 재시작하세요.'))))):
  edit?.op==='trash'?h('div',{className:'edit',style:{maxHeight:'50%',overflow:'auto'}},
  row(h('b',null,data?.me.admin?'전체 휴지통':'내 휴지통'),btn('닫기',()=>setEdit(null))),
  small('복원하면 연구실 전체에 원문과 연결된 메모리가 다시 표시됩니다.'),
