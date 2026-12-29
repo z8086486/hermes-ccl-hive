@@ -25,6 +25,8 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         z.write(f, f if f.startswith("assets/") else f.split("/", 1)[-1])
 with zipfile.ZipFile(out) as z:
     assert z.testzip() is None
+    if platform == "macOS":
+        assert z.getinfo("install.command").external_attr >> 16 & 0o111
 out.with_suffix(".zip.sha256").write_text(
-    hashlib.sha256(out.read_bytes()).hexdigest() + "  " + out.name + "\n"
+    hashlib.sha256(out.read_bytes()).hexdigest() + "  " + out.name + "\n", newline="\n"
 )

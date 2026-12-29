@@ -22,7 +22,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          # The Mac ZIP contains portable source and an executable shell launcher.
+          - os: ubuntu-latest
             target: macOS
           - os: windows-latest
             target: Windows
