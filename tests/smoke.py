@@ -37,7 +37,15 @@ with tempfile.TemporaryDirectory() as t:
     import secrets
 
     token = secrets.token_urlsafe(32)
-    with HTTPServer(("127.0.0.1", 0), Fake) as srv:
+
+    class Loopback(HTTPServer):
+        def server_bind(self):
+            from socketserver import TCPServer
+
+            TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address
+
+    with Loopback(("127.0.0.1", 0), Fake) as srv:
         threading.Thread(target=srv.handle_request, daemon=True).start()
         url = "http://127.0.0.1:" + str(srv.server_port)
         assert api.configure(api.Settings(url=url, name="test", key=token))
