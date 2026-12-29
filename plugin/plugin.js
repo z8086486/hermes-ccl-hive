@@ -90,7 +90,9 @@ function Workspace({ctx,revision,settings}){
  const [mode,setMode]=useState(0),[id,select]=useState(''),[point,focus]=useState(null)
  const [filter,setFilter]=useState({}),[q,setQ]=useState(''),[edit,setEdit]=useState(null)
  const [busy,lock]=useState(false),[notice,say]=useState(''),[branch,setBranch]=useState(null)
+ const [chosen,pick]=useState([])
  const anchor=useRef(null)
+ useEffect(()=>pick([]),[mode,filter,q,edit?.op==='trash'])
  const post=(op,body)=>ctx.rest('/'+op,{method:'POST',body,timeoutMs:55000})
  const history=useQuery({queryKey:['ccl',revision,'history'],queryFn:()=>post('history',{}),enabled:edit?.op==='history',refetchInterval:10000,retry:1,gcTime:0})
  const trash=useQuery({queryKey:['ccl',revision,'trash'],queryFn:()=>post('trash',{}),enabled:edit?.op==='trash',refetchInterval:3000,retry:1,gcTime:0})
@@ -112,6 +114,12 @@ function Workspace({ctx,revision,settings}){
   lock(true)
   try{
    const {op,id,seq,value}=edit
+   if(op==='batch'){
+    const n=await post('batch',{ids:edit.ids,action:edit.action,confirm:edit.ids.length})
+    pick([]);open('');say(n+'건 '+({delete:'휴지통 이동',restore:'복원',purge:'완전 삭제'})[edit.action]+' 완료')
+    await list.refetch()
+    return
+   }
    const out=await post(op,op==="purge"?{id,confirm:id}:{id,point:seq,[op==='fact'?'body':op]:value.trim()})
    await list.refetch()
    setEdit(null)
@@ -134,6 +142,21 @@ function Workspace({ctx,revision,settings}){
   return {...s,name:named(s),title:s.body||s.title,project:c?.project,sub:c?.title}
  })
  const filtered=entries.filter(s=>(!filter.name||s.name===filter.name)&&(!filter.project||s.project===filter.project)&&(!filter.date||day(s.ts)===filter.date)&&(!q||match(s.title,q)||match(s.sub,q)||(mode===0&&search.data?.some(r=>r.cid===s.cid))))
+ const owned=new Set(chats.filter(c=>c.uid===data?.me.id).map(c=>c.id))
+ const eligible=new Set(filtered.filter(s=>data?.me.admin||owned.has(s.cid)).map(s=>s.cid))
+ function checkbox(cid,title){
+  return h('input',{type:'checkbox','aria-label':title+' 선택',checked:chosen.includes(cid),style:{cursor:'pointer',width:16,height:16,flexShrink:0},onChange:e=>pick(e.target.checked?[...chosen,cid]:chosen.filter(c=>c!==cid))})
+ }
+ function selection(ids,bin=false){
+  const selected=ids.filter(cid=>chosen.includes(cid))
+  const all=selected.length===ids.length
+  const ask=action=>setEdit({op:'batch',action,ids:selected,title:selected.length+'건을 '+({delete:'휴지통으로 이동할까요?',restore:'다시 공유할까요?',purge:'영구 삭제할까요?'})[action]})
+  if(!ids.length)return null
+  return h('div',{style:{display:'flex',gap:7,alignItems:'center',flexWrap:'wrap',padding:'8px 0'}},
+    btn(all?'선택 해제':'전체 선택',()=>pick(all?[]:ids),'plain'),small(selected.length+' / '+ids.length+'건'),
+    bin&&btn('선택 복원',()=>ask('restore'),'',!selected.length),
+    (!bin||data?.me.admin)&&btn(bin?'선택 완전 삭제':'선택 삭제',()=>ask(bin?'purge':'delete'),'danger',!selected.length))
+ }
  const parent=chats.find(c=>c.id===chat?.parent)
  const children=chats.filter(c=>c.parent===id)
  return h('div',{className:'ccl'},h('style',null,css),
@@ -156,7 +179,10 @@ function Workspace({ctx,revision,settings}){
  row(h('b',null,data?.me.admin?'전체 휴지통':'내 휴지통'),btn('닫기',()=>setEdit(null))),
  small('개인 Chats에서 삭제한 대화도 이곳으로 이동합니다. 복원하면 CCL에만 다시 공유됩니다.'),
  trash.isError?empty('휴지통을 열 수 없습니다. Hermes 게이트웨이와 CCL 연결을 확인하세요.'):!trash.data?empty('불러오는 중…'):!trash.data.length?empty('휴지통이 비어 있습니다.'):
- trash.data.map(t=>h('div',{key:t.id,style:{marginTop:10,overflowWrap:'anywhere'}},row(small(date(t.deleted)),t.title,btn('복원',()=>setEdit({op:'restore',id:t.id,title:'다시 공유할까요?',value:t.title})),data?.me.admin&&btn('완전 삭제',()=>setEdit({op:'purge',id:t.id,title:'공유 대화를 영구 삭제할까요?',value:t.title}),'danger'))))):
+ h('div',null,selection(trash.data.map(t=>t.id),true),trash.data.map(t=>h('div',{key:t.id,style:{marginTop:10,overflowWrap:'anywhere'}},row(checkbox(t.id,t.title),small(date(t.deleted)),t.title,btn('복원',()=>setEdit({op:'restore',id:t.id,title:'다시 공유할까요?',value:t.title})),data?.me.admin&&btn('완전 삭제',()=>setEdit({op:'purge',id:t.id,title:'공유 대화를 영구 삭제할까요?',value:t.title}),'danger')))))):
+ edit?.op==='batch'?h('div',{className:'edit'},h('b',null,edit.title),
+ h('p',null,({delete:'선택한 공유 대화를 휴지통으로 이동합니다. 이후 복원할 수 있습니다.',restore:'선택한 대화와 연결된 메모리를 연구실 전체에 다시 공유합니다.',purge:'공유 기록과 연결된 메모리 및 참고 내역을 영구 삭제합니다. 복원하거나 같은 세션을 다시 공유할 수 없습니다.'})[edit.action],' 개인 Chats와 기존 분기는 유지됩니다.'),
+ row(btn(({delete:'휴지통으로 이동',restore:'복원 및 공유',purge:'영구 삭제'})[edit.action],submit,edit.action==='restore'?'on':'danger',busy),btn('취소',()=>setEdit(null),'',busy))):
  edit&&h('div',{className:'edit',style:{overflowWrap:'anywhere'}},h('b',null,edit.title),
  edit.op==='purge'?h('p',null,'「'+edit.value+'」의 공유 기록과 연결된 메모리 및 참고 내역을 삭제합니다. 복원하거나 같은 세션을 다시 공유할 수 없습니다. 개인 Chats와 이미 생성된 분기는 유지됩니다.'):
  edit.op==='share'?h('p',null,'「'+edit.value+'」의 기존 질문과 답변, 앞으로 추가되는 메시지를 모두 공유합니다.'):
@@ -169,10 +195,10 @@ function Workspace({ctx,revision,settings}){
  h('input',field('text',{type:'search',placeholder:mode?'내용 검색':'제목 및 대화 내용 검색',className:'wide',maxLength:120})),
  menu('name','작성자 전체',entries.map(c=>c.name)),menu('project','전체 프로젝트',entries.map(c=>c.project).filter(Boolean)),
  h('input',field('date',{type:'date',title:'작성일',className:'wide'})),
- h('div',{className:'wide'},row(small(filtered.length+'건'),btn('필터 초기화',reset,'plain'),q&&mode===0&&search.isError&&small('본문 검색 실패')))),
+ h('div',{className:'wide'},row(small(filtered.length+'건'),btn('필터 초기화',reset,'plain'),q&&mode===0&&search.isError&&small('본문 검색 실패')),mode===0&&!edit&&(filter.text||'').trim()===q&&selection([...eligible]))),
  h('div',{className:'scroll',style:{padding:'0 10px 12px'}},!data?empty('불러오는 중…'):!filtered.length?empty('표시할 항목이 없습니다.'):
- filtered.map((s,i)=>h('button',{key:s.cid+'-'+i,className:'item '+(s.cid===id&&point===(s.seq??null)?'on':''),onClick:()=>open(s.cid,s.seq??null)},
- small(s.name,' · ',s.project),h('b',null,s.title),small(day(s.ts),' · ',s.sub))))),
+ filtered.map((s,i)=>h('div',{key:s.cid+'-'+i,style:{display:'flex',alignItems:'center'}},mode===0&&!edit&&eligible.has(s.cid)&&checkbox(s.cid,s.title),h('button',{style:{minWidth:0,flex:1},className:'item '+(s.cid===id&&point===(s.seq??null)?'on':''),onClick:()=>open(s.cid,s.seq??null)},
+ small(s.name,' · ',s.project),h('b',null,s.title),small(day(s.ts),' · ',s.sub)))))),
  h('main',null,!chat?h('div',{style:{margin:'auto',textAlign:'center',padding:32}},h('h2',null,tabs[mode]),h('p',null,['연구실 대화를 선택해 읽거나 원하는 시점에서 내 대화로 이어가세요.','공유한 지식을 선택하면 근거가 된 메시지가 열립니다.','질문할 때 모델에 제공된 참고 자료와 원문을 확인하세요.'][mode]),small('원문은 읽기 전용입니다. 분기한 대화도 연구실에 공유됩니다.')):h('header',null,
  btn('‹ 목록',()=>open(''),'back'),h('div',{style:{flex:1}},h('h2',null,chat.title),small(chat.name,' · ',chat.project,' · ',date(chat.started),' · 원문 읽기 전용')),
  chat.uid===data.me.id&&btn('프로젝트 변경',()=>start('project','프로젝트 이름',chat.project)),

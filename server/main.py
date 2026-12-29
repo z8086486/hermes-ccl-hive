@@ -178,6 +178,51 @@ def profile(request: Request, b: dict):
     return dict(admin=admin, model=model)
 
 
+def change_chat(d, uid, op, cid):
+    if op == "purge":
+        if not d.execute("select 1 from admins where uid=?", (uid,)).fetchone():
+            raise HTTPException(403)
+        original = one(
+            d,
+            "select uid,local from chats join trash on chats.id=trash.cid where chats.id=?",
+            cid,
+        )
+        d.execute(
+            "insert into purged values(?,?)", (original["uid"], original["local"])
+        )
+        for ref in d.execute(
+            "select rowid,sources from refs where instr(sources,?)>0", (cid,)
+        ).fetchall():
+            keep = [v for v in json.loads(ref["sources"]) if v["cid"] != cid]
+            if keep:
+                d.execute(
+                    "update refs set sources=? where rowid=?",
+                    (json.dumps(keep), ref["rowid"]),
+                )
+            else:
+                d.execute("delete from refs where rowid=?", (ref["rowid"],))
+        d.execute("update chats set parent=null,point=null where parent=?", (cid,))
+        for table in ("facts", "msgs", "moderated", "trash"):
+            d.execute(f"delete from {table} where cid=?", (cid,))
+        d.execute("delete from chats where id=?", (cid,))
+        return True
+    if op in ("delete", "restore"):
+        other = one(d, "select uid from chats where id=?", cid)["uid"] != uid
+        admin = d.execute("select 1 from admins where uid=?", (uid,)).fetchone()
+        if not admin and (
+            other or d.execute("select 1 from moderated where cid=?", (cid,)).fetchone()
+        ):
+            raise HTTPException(403)
+        if op == "delete":
+            if other:
+                d.execute("insert or ignore into moderated values(?)", (cid,))
+            d.execute("insert or ignore into trash values(?,?)", (cid, time.time()))
+        else:
+            d.execute("delete from moderated where cid=?", (cid,))
+            d.execute("delete from trash where cid=?", (cid,))
+        return True
+
+
 @app.post("/api/{op}")
 def api(op: str, b: dict, request: Request):
     uid = request.state.user["id"]
@@ -226,51 +271,24 @@ def api(op: str, b: dict, request: Request):
                     (cid, i, m["role"], text(m["body"], 2000000), float(m["ts"])),
                 )
             return cid
+        if op == "batch":
+            action = b.get("action")
+            ids = b.get("ids")
+            check(
+                action in ("delete", "restore", "purge")
+                and isinstance(ids, list)
+                and ids
+            )
+            ids = list(dict.fromkeys(text(i, 40) for i in ids))
+            check(b.get("confirm") == len(ids))
+            for target in ids:
+                change_chat(d, uid, action, target)
+            return len(ids)
         cid = text(b.get("id"), 40)
-        if op == "purge":
-            if not d.execute("select 1 from admins where uid=?", (uid,)).fetchone():
-                raise HTTPException(403)
-            check(b.get("confirm") == cid)
-            original = one(
-                d,
-                "select uid,local from chats join trash on chats.id=trash.cid where chats.id=?",
-                cid,
-            )
-            d.execute(
-                "insert into purged values(?,?)", (original["uid"], original["local"])
-            )
-            for ref in d.execute(
-                "select rowid,sources from refs where instr(sources,?)>0", (cid,)
-            ).fetchall():
-                keep = [v for v in json.loads(ref["sources"]) if v["cid"] != cid]
-                if keep:
-                    d.execute(
-                        "update refs set sources=? where rowid=?",
-                        (json.dumps(keep), ref["rowid"]),
-                    )
-                else:
-                    d.execute("delete from refs where rowid=?", (ref["rowid"],))
-            d.execute("update chats set parent=null,point=null where parent=?", (cid,))
-            for table in ("facts", "msgs", "moderated", "trash"):
-                d.execute(f"delete from {table} where cid=?", (cid,))
-            d.execute("delete from chats where id=?", (cid,))
-            return True
-        if op in ("delete", "restore"):
-            other = one(d, "select uid from chats where id=?", cid)["uid"] != uid
-            admin = d.execute("select 1 from admins where uid=?", (uid,)).fetchone()
-            if not admin and (
-                other
-                or d.execute("select 1 from moderated where cid=?", (cid,)).fetchone()
-            ):
-                raise HTTPException(403)
-            if op == "delete":
-                if other:
-                    d.execute("insert or ignore into moderated values(?)", (cid,))
-                d.execute("insert or ignore into trash values(?,?)", (cid, time.time()))
-            else:
-                d.execute("delete from moderated where cid=?", (cid,))
-                d.execute("delete from trash where cid=?", (cid,))
-            return True
+        if op in ("delete", "restore", "purge"):
+            if op == "purge":
+                check(b.get("confirm") == cid)
+            return change_chat(d, uid, op, cid)
         c = one(d, "select * from visible_chats where id=?", cid)
         if op == "read":
             return rows(d, "select * from msgs where cid=? order by seq", cid)

@@ -214,6 +214,7 @@ def action(op: str, body: dict, response: Response):
         "delete",
         "restore",
         "purge",
+        "batch",
         "trash",
     }:
         raise HTTPException(404)
