@@ -18,4 +18,13 @@ for name in sys.argv[1:]:
                 "insert into users values(?,?,null)",
                 (uuid.uuid4().hex, hashlib.sha256(key.encode()).hexdigest()),
             )
+        cert = Path("config/tls/server.crt")
+        if cert.is_file():
+            import ssl
+
+            key = (
+                hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+                + "."
+                + key
+            )
         f.write(key)

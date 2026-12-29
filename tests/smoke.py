@@ -32,7 +32,14 @@ with tempfile.TemporaryDirectory() as t:
             assert self.headers["Authorization"] == "Bearer " + token
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(json.dumps({"me": {"name": "test"}}).encode())
+            self.wfile.write(json.dumps({"me": {"name": "test", "id": "u1"}}).encode())
+
+        def do_POST(self):
+            assert self.path == "/api/profile"
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"admin": False, "model": "fake"}).encode())
 
     import secrets
 
@@ -46,7 +53,7 @@ with tempfile.TemporaryDirectory() as t:
             self.server_name, self.server_port = self.server_address
 
     with Loopback(("127.0.0.1", 0), Fake) as srv:
-        threading.Thread(target=srv.handle_request, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
         url = "http://127.0.0.1:" + str(srv.server_port)
         assert api.configure(api.Settings(url=url, name="test", key=token))
         assert token not in json.dumps(api.settings(Response()))
@@ -61,5 +68,28 @@ with tempfile.TemporaryDirectory() as t:
                 assert e.status_code == 400
             else:
                 raise AssertionError
-        assert api.load()["url"] == url and not api.load()["sync"]
+        assert api.load()["url"] == url and api.load()["sync"]
+        srv.shutdown()
+    import sqlite3, contextlib
+
+    cfg = api.load()
+    with contextlib.closing(sqlite3.connect(profile / "state.db")) as db, db:
+        db.executescript("""create table sessions(id,title,started_at);
+        create table messages(session_id,id,role,content,timestamp,active,_compressed_summary);""")
+        for i, sid in enumerate(["old", "new"]):
+            db.execute(
+                "insert into sessions values(?,?,?)",
+                (sid, sid, cfg["since"] + 2 * i - 1),
+            )
+            db.execute(
+                "insert into messages values(?,1,'user','message',1,1,0)", (sid,)
+            )
+    with patch.object(api, "request", return_value="cid") as send:
+        api.sync_once(cfg, {})
+        assert send.call_count == 1 and send.call_args.args[1]["local"] == "new"
+        assert api.history(cfg)[0]["id"] == "old"
+        assert api.action("share", {"id": "old"}, Response()) == "cid"
+        assert not api.history(api.load())
+    api.relay.shutdown()
+    api.relay.server_close()
 print("Install and settings OK")

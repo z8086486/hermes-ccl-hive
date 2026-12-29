@@ -58,4 +58,33 @@ with tempfile.TemporaryDirectory() as t, contextlib.chdir(t):
     assert not s.trash(b) and len(s.trash(a)) == 1
     call("restore")
     assert len(call("read")) == 2 and len(s.listing(b)["facts"]) == 1 and not s.trash(a)
+    import secrets
+    from set_admin import verifier
+    from pathlib import Path
+
+    secret = secrets.token_hex(18)
+    Path("config").mkdir()
+    Path("config/admin.hash").write_text(verifier(secret))
+
+    def role(pw):
+        return s.profile(b, dict(name="second", admin=True, password=pw))
+
+    try:
+        role("incorrect")
+    except s.HTTPException as e:
+        assert e.status_code == 403
+    else:
+        raise AssertionError
+    denied("delete", 403)
+    assert role(secret)["admin"]
+    call("delete", b)
+    try:
+        call("restore", a)
+    except s.HTTPException as e:
+        assert e.status_code == 403
+    else:
+        raise AssertionError
+    call("restore", b)
+    s.profile(b, dict(name="second"))
+    denied("delete", 403)
     print("PASS")

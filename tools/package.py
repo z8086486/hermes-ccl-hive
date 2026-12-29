@@ -11,6 +11,9 @@ files = [
     "plugin/install.py",
     "README.md",
     "assets/hive.png",
+    "assets/connect.png",
+    "assets/admin.png",
+    "server/README.md",
 ]
 if platform == "macOS":
     files += ["plugin/install.command"]
@@ -22,7 +25,7 @@ out = Path("dist") / f"hermes-ccl-hive-{platform}.zip"
 out.parent.mkdir(exist_ok=True)
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
     for f in files:
-        z.write(f, f if f.startswith("assets/") else f.split("/", 1)[-1])
+        z.write(f, f if f.startswith(("assets/", "server/")) else f.split("/", 1)[-1])
 with zipfile.ZipFile(out) as z:
     assert z.testzip() is None
     if platform == "macOS":

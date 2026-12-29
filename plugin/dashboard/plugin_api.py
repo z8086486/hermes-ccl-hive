@@ -1,6 +1,7 @@
 """Hermes gateway adapter. Only authenticated Hermes routes can use the stored key."""
 
-import contextlib
+import contextlib, time, secrets, hashlib, ssl, io, shutil
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import json
 import os
@@ -27,7 +28,8 @@ class Settings(BaseModel):
     url: str
     name: str
     key: SecretStr = SecretStr("")
-    sync: bool = False
+    admin: bool = False
+    password: SecretStr = SecretStr("")
 
 
 def endpoint(url):
@@ -69,16 +71,32 @@ def save(cfg):
     os.replace(f.name, config)
 
 
+def connection(cfg, timeout):
+    u = urlsplit(endpoint(cfg["url"]))
+    if u.scheme == "http":
+        return http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
+    if not cfg.get("pin"):
+        return http.client.HTTPSConnection(u.hostname, u.port, timeout=timeout)
+
+    class Pinned(http.client.HTTPSConnection):
+        def connect(self):
+            super().connect()
+            actual = hashlib.sha256(self.sock.getpeercert(binary_form=True)).hexdigest()
+            if not secrets.compare_digest(actual, cfg["pin"]):
+                self.close()
+                raise ssl.SSLError("Server fingerprint mismatch")
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return Pinned(u.hostname, u.port, timeout=timeout, context=ctx)
+
+
 def request(op, data=None, cfg=None):
     cfg = cfg or load()
     if not cfg:
         raise HTTPException(409, "Not configured")
-    u = urlsplit(endpoint(cfg["url"]))
-    conn = (
-        http.client.HTTPSConnection
-        if u.scheme == "https"
-        else http.client.HTTPConnection
-    )(u.hostname, u.port, timeout=15)
+    conn = connection(cfg, 15)
     try:
         conn.request(
             "GET" if data is None else "POST",
@@ -108,7 +126,8 @@ def settings(response: Response):
     return dict(
         url=cfg.get("url", ""),
         name=cfg.get("name", ""),
-        sync=cfg.get("sync", False),
+        admin=cfg.get("admin", False),
+        invited=(folder / "invite.key").is_file(),
         status=status,
     )
 
@@ -121,16 +140,43 @@ def configure(body: Settings):
     with lock:
         old = load()
         key = body.key.get_secret_value().strip()
+        pin = ""
         if not key and url == old.get("url"):
-            key = old.get("key", "")
+            key = old["key"]
+            pin = old.get("pin", "")
+        elif not key and not old and (folder / "invite.key").is_file():
+            key = (folder / "invite.key").read_text().strip()
+        if "." in key:
+            pin, key = key.split(".", 1)
+            if not re.fullmatch("[0-9a-f]{64}", pin) or not url.startswith("https://"):
+                raise HTTPException(400)
         if not re.fullmatch(r"[!-~]{12,512}", key) or not 1 <= len(name) <= 32:
-            raise HTTPException(400, "Check credentials")
-        cfg = dict(url=url, key=key, name=name, sync=body.sync)
-        me = request("list", cfg=cfg)["me"]
-        if me["name"] != name:
-            request("name", {"name": name}, cfg)
+            raise HTTPException(400)
+        cfg = dict(url=url, key=key, name=name, pin=pin)
+        remote = request("list", cfg=cfg)
+        profile = request(
+            "profile",
+            dict(
+                name=name, admin=body.admin, password=body.password.get_secret_value()
+            ),
+            cfg,
+        )
+        same = key == old.get("key") and url == old.get("url")
+        cfg.update(
+            admin=profile["admin"],
+            sync=True,
+            since=old.get("since", time.time()) if same else time.time(),
+            shared=old.get("shared", []) if same else [],
+            uid=remote["me"]["id"],
+        )
+        cfg["shared"] = list(
+            set(cfg["shared"]) | {x["local"] for x in remote.get("mine", [])}
+        )
+        cfg["model"] = profile["model"]
+        cfg["proxy_key"] = old.get("proxy_key") or secrets.token_urlsafe(32)
+        provider(cfg)
         save(cfg)
-        status = "대기 중" if body.sync else "꺼짐"
+        status = "대기 중"
         wake.set()
     return True
 
@@ -144,6 +190,21 @@ def listing(response: Response):
 @router.post("/{op}")
 def action(op: str, body: dict, response: Response):
     response.headers["Cache-Control"] = "no-store"
+    if op in ("history", "share"):
+        with lock:
+            cfg = load()
+            if "since" not in cfg:
+                raise HTTPException(409)
+            items = history(cfg)
+            if op == "history":
+                return items
+            sid = body.get("id")
+            if not any(x["id"] == sid for x in items):
+                raise HTTPException(404)
+            cid = sync_once(cfg, {}, sid)
+            cfg["shared"].append(sid)
+            save(cfg)
+            return cid
     if op not in {
         "read",
         "search",
@@ -191,14 +252,36 @@ def content(v):
     return v
 
 
-def sync_once(cfg, seen):
+def history(cfg):
+    if not (home / "state.db").exists():
+        return []
+    with contextlib.closing(
+        sqlite3.connect((home / "state.db").as_uri() + "?mode=ro", uri=True)
+    ) as d:
+        shared = set(cfg["shared"])
+        return [
+            dict(id=sid, title=title or "제목 없는 대화", ts=ts)
+            for sid, title, ts in d.execute(
+                """select id,title,started_at from sessions s where started_at<? and exists (select 1 from messages where session_id=s.id and active=1 and role in ('user','assistant') and content is not null and _compressed_summary=0) order by started_at desc""",
+                (cfg["since"],),
+            )
+            if sid not in shared
+        ]
+
+
+def sync_once(cfg, seen, only=None):
     path = home / "state.db"
     if not path.is_file():
         return
     with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as d:
-        for sid, title, mid in d.execute(
-            """select s.id,s.title,max(m.id) from sessions s join messages m on s.id=m.session_id where m.role in ('user','assistant') and m.active=1 and m.content is not null group by s.id"""
+        for sid, title, mid, started in d.execute(
+            """select s.id,s.title,max(m.id),s.started_at from sessions s join messages m on s.id=m.session_id where m.role in ('user','assistant') and m.active=1 and m.content is not null group by s.id"""
         ).fetchall():
+            if only is not None:
+                if only != sid:
+                    continue
+            elif started < cfg["since"] and sid not in cfg["shared"]:
+                continue
             if seen.get(sid) == mid:
                 continue
             if cfg != load():
@@ -212,7 +295,7 @@ def sync_once(cfg, seen):
                 if body:
                     msgs.append(dict(role=role, body=body, ts=ts))
             if msgs:
-                request(
+                result = request(
                     "sync",
                     dict(
                         local=sid,
@@ -222,7 +305,13 @@ def sync_once(cfg, seen):
                     ),
                     cfg,
                 )
+                if only and not result:
+                    raise HTTPException(409)
                 seen[sid] = mid
+                if only:
+                    return result
+    if only:
+        raise HTTPException(404)
 
 
 def worker():
@@ -235,7 +324,7 @@ def worker():
             if cfg != last:
                 seen.clear()
                 last = cfg
-            if cfg.get("sync"):
+            if cfg.get("sync") and "since" in cfg:
                 sync_once(cfg, seen)
                 status = "동기화 정상"
             else:
@@ -246,5 +335,113 @@ def worker():
         wake.clear()
 
 
+class ModelRelay(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def forward(self):
+        cfg = load()
+        if (
+            self.path not in ("/v1/models", "/v1/chat/completions")
+            or not cfg.get("proxy_key")
+            or not secrets.compare_digest(
+                self.headers.get("Authorization", ""), "Bearer " + cfg["proxy_key"]
+            )
+        ):
+            return self.send_error(403)
+        conn = connection(cfg, 1800)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= size <= 16000000:
+                return self.send_error(413)
+            conn.request(
+                self.command,
+                self.path,
+                self.rfile.read(size) if size else None,
+                {
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer " + cfg["key"],
+                },
+            )
+            res = conn.getresponse()
+            self.send_response(res.status)
+            self.send_header(
+                "Content-Type", res.getheader("Content-Type", "application/json")
+            )
+            self.end_headers()
+            while chunk := res.read1(16384):
+                self.wfile.write(chunk)
+        except (OSError, http.client.HTTPException):
+            self.close_connection = True
+        finally:
+            conn.close()
+
+    do_POST = do_GET = forward
+
+
+relay = None
+
+
+def listen(port):
+    global relay
+    if relay is None:
+        relay = ThreadingHTTPServer(("127.0.0.1", port), ModelRelay)
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+    return relay.server_port
+
+
+def provider(cfg):
+    from ruamel.yaml import YAML
+
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    path = home / "config.yaml"
+    doc = yaml.load(path.read_text(encoding="utf8"))
+    cfg["port"] = listen(load().get("port", 0))
+    url = "http://127.0.0.1:" + str(cfg["port"]) + "/v1"
+    model = cfg["model"]
+    if not re.fullmatch(r"[a-zA-Z0-9._/-]{1,160}", model):
+        raise HTTPException(400)
+    name = "ccl-hive"
+    opts = dict(base_url=url, api_mode="chat_completions", key_env="HIVE_LOCAL_TOKEN")
+    doc.setdefault("providers", {})[name] = dict(
+        name="CCL Hive",
+        model=model,
+        discover_models=False,
+        models={model: dict(context_length=102400)},
+        context_length=102400,
+        **opts,
+    )
+    doc["model"] = dict(default=model, provider=name, **opts)
+    out = io.StringIO()
+    yaml.dump(doc, out)
+    env = home / ".env"
+    old = env.read_text(encoding="utf8") if env.exists() else ""
+    for file, value in (
+        (
+            env,
+            re.sub(r"(?m)^HIVE_LOCAL_TOKEN=.*\n?", "", old).rstrip()
+            + "\nHIVE_LOCAL_TOKEN="
+            + cfg["proxy_key"]
+            + "\n",
+        ),
+        (path, out.getvalue()),
+    ):
+        if file.exists() and not (folder / (file.name + ".before")).exists():
+            shutil.copy2(file, folder / (file.name + ".before"))
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf8", dir=home, delete=False
+        ) as f:
+            f.write(value)
+        os.replace(f.name, file)
+
+
 if __name__ != "__main__":
+    if load().get("port"):
+        try:
+            listen(load()["port"])
+        except OSError:
+            status = "모델 연결 포트 사용 중"
+
     threading.Thread(target=worker, daemon=True, name="ccl-workspace-sync").start()

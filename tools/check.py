@@ -12,7 +12,7 @@ for f in subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
         continue
     p = Path(f)
     if (
-        f == "assets/hive.png"
+        f in {"assets/hive.png", "assets/connect.png", "assets/admin.png"}
         and not p.is_symlink()
         and p.read_bytes().startswith(b"\x89PNG")
     ):

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 app = FastAPI(docs_url=None, openapi_url=None, redoc_url=None)
 base = os.environ["LLM_BASE_URL"]
@@ -35,6 +35,9 @@ with closing(db()) as d:
  CREATE TABLE IF NOT EXISTS facts(id TEXT PRIMARY KEY,uid TEXT,cid TEXT,seq INTEGER,body TEXT,ts REAL);
  CREATE TABLE IF NOT EXISTS trash(cid TEXT PRIMARY KEY,deleted REAL NOT NULL);
  CREATE VIEW IF NOT EXISTS visible_chats AS SELECT * FROM chats WHERE id NOT IN (SELECT cid FROM trash);
+ CREATE TABLE IF NOT EXISTS admins(uid TEXT PRIMARY KEY);
+ CREATE TABLE IF NOT EXISTS attempts(uid TEXT,ts REAL);
+ CREATE TABLE IF NOT EXISTS moderated(cid TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS refs(uid TEXT,ts REAL,sources TEXT);
  """)
 
@@ -71,11 +74,17 @@ async def authenticate(req: Request, next_call):
     if not user:
         return Response(status_code=401)
     req.state.user = dict(user)
+    with closing(db()) as d:
+        req.state.user["admin"] = bool(
+            d.execute("select 1 from admins where uid=?", (user["id"],)).fetchone()
+        )
     return await next_call(req)
 
 
 @app.get("/")
 def home():
+    if Path("app/index.html").is_file():
+        return HTMLResponse(Path("app/index.html").read_text())
     return {"service": "Hive"}
 
 
@@ -95,6 +104,7 @@ def listing(request: Request):
         return dict(
             me=me,
             model=model,
+            mine=rows(d, "select local,id from chats where uid=?", me["id"]),
             chats=rows(
                 d,
                 """select c.id,c.uid,c.title,c.project,c.parent,c.point,u.name,min(m.ts) started,max(m.ts) updated,count(*) n from visible_chats c join users u on u.id=c.uid join msgs m on m.cid=c.id group by c.id order by updated desc""",
@@ -112,9 +122,55 @@ def trash(request: Request):
     with closing(db()) as d:
         return rows(
             d,
-            "select c.id,c.title,t.deleted from chats c join trash t on t.cid=c.id where c.uid=? order by t.deleted desc",
+            "select c.id,c.title,t.deleted from chats c join trash t on t.cid=c.id where (c.uid=? and c.id not in (select cid from moderated)) or ? order by t.deleted desc",
             request.state.user["id"],
+            request.state.user.get("admin", False),
         )
+
+
+@app.post("/api/profile")
+def profile(request: Request, b: dict):
+    uid = request.state.user["id"]
+    name = text(b.get("name"), 32)
+    admin = b.get("admin") is True
+    with closing(db()) as d, d:
+        d.execute("begin immediate")
+        if admin:
+            now = time.time()
+            d.execute("delete from attempts where ts<?", (now - 300,))
+            if (
+                d.execute(
+                    "select count(*) from attempts where uid=?", (uid,)
+                ).fetchone()[0]
+                >= 5
+            ):
+                raise HTTPException(429)
+            file = Path("config/admin.hash")
+            if not file.is_file():
+                raise HTTPException(503)
+            salt, digest = file.read_text().strip().split(":")
+            password = text(b.get("password"), 128)
+            supplied = hashlib.scrypt(
+                password.encode(),
+                salt=bytes.fromhex(salt),
+                n=2**15,
+                r=8,
+                p=1,
+                maxmem=67108864,
+            )
+            if not secrets.compare_digest(supplied, bytes.fromhex(digest)):
+                d.execute("insert into attempts values(?,?)", (uid, now))
+                d.commit()
+                raise HTTPException(403)
+        try:
+            d.execute("update users set name=? where id=?", (name, uid))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409)
+        if admin:
+            d.execute("insert or ignore into admins values(?)", (uid,))
+        else:
+            d.execute("delete from admins where uid=?", (uid,))
+    return dict(admin=admin, model=model)
 
 
 @app.post("/api/{op}")
@@ -163,11 +219,19 @@ def api(op: str, b: dict, request: Request):
             return cid
         cid = text(b.get("id"), 40)
         if op in ("delete", "restore"):
-            if one(d, "select uid from chats where id=?", cid)["uid"] != uid:
+            other = one(d, "select uid from chats where id=?", cid)["uid"] != uid
+            admin = d.execute("select 1 from admins where uid=?", (uid,)).fetchone()
+            if not admin and (
+                other
+                or d.execute("select 1 from moderated where cid=?", (cid,)).fetchone()
+            ):
                 raise HTTPException(403)
             if op == "delete":
+                if other:
+                    d.execute("insert or ignore into moderated values(?)", (cid,))
                 d.execute("insert or ignore into trash values(?,?)", (cid, time.time()))
             else:
+                d.execute("delete from moderated where cid=?", (cid,))
                 d.execute("delete from trash where cid=?", (cid,))
             return True
         c = one(d, "select * from visible_chats where id=?", cid)
@@ -247,7 +311,7 @@ def retrieve(q):
                 if body.strip() == q.strip().lower():
                     continue
                 score = sum(min(9, len(k)) for k in keys if k in body)
-                if score < 3:
+                if score < 2:
                     continue
                 ranked.append((score + (6 if table == "facts" else 0), dict(r), table))
     out = []
@@ -297,7 +361,7 @@ async def complete(request: Request):
     # Fresh sessions only. Never pull later turns from the parent into a branch.
     if len(user) == 1 and not any(m["role"] in ("assistant", "tool") for m in msgs):
         q = content(user[0])
-        src = retrieve(q[:1200]) if len(q) < 5000 else []
+        src = retrieve(q[:1200])
         if src:
             with closing(db()) as d, d:
                 d.execute(

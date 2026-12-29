@@ -54,3 +54,11 @@ write(
     home / "desktop-plugins" / name / "plugin.js", (source / "plugin.js").read_bytes()
 )
 print("CCL Workspace 설치 완료")
+# A separately delivered per-device invitation may sit beside the installer.
+import sys
+
+base = Path(sys.executable).parent if getattr(sys, "frozen", False) else source
+invite = base / "invite.key"
+private = home / "plugin-data" / name
+if invite.is_file() and not (private / "connection.json").exists():
+    write(private / "invite.key", invite.read_bytes())

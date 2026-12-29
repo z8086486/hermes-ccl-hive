@@ -58,31 +58,33 @@ function Panel({ctx}){
  return h(Workspace,{key:revision,ctx,revision,settings:()=>{config.refetch();editing(true)}})
 }
 function Connection({ctx,initial,close,saved}){
- const [form,set]=useState({name:initial.name,url:initial.url,key:'',sync:initial.sync})
+ const [form,set]=useState({name:initial.name,url:initial.url,key:'',admin:!!initial.admin,password:''})
  const [error,show]=useState(''),[busy,setBusy]=useState(false)
  const changed=form.url.trim()!==initial.url
  function input(key,label,placeholder,maxLength){
-  return h('label',{style:{display:'block',margin:'18px 0'}},label,h('input',{className:'wide',style:{marginTop:6},type:key==='key'?'password':'text',autoComplete:'off',maxLength,placeholder,value:form[key],onChange:e=>set({...form,[key]:e.target.value,...(key==='url'?{key:'',sync:false}:key==='key'?{sync:false}:{})})}))
+  return h('label',{style:{display:'block',margin:'18px 0'}},label,h('input',{className:'wide',style:{marginTop:6},type:['key','password'].includes(key)?'password':'text',autoComplete:'off',maxLength,placeholder,value:form[key],onChange:e=>set({...form,[key]:e.target.value,...(key==='url'?{key:'',admin:false,password:''}:key==='key'?{admin:false,password:''}:{})})}))
  }
  async function submit(){
   if(busy)return
   setBusy(true);show('')
   try{await ctx.rest('/settings',{method:'POST',body:form,timeoutMs:40000});await saved()}
-  catch(e){show(String(e.message).includes('409')?'이미 사용 중인 이름입니다.':'서버 주소, SSH 터널, 개인 연결 키와 이름을 확인하세요. 기존 설정은 유지됩니다.')}
+  catch(e){show(String(e.message).includes('403')?'관리자 암호가 맞지 않습니다.':String(e.message).includes('429')?'5분 후 다시 시도하세요.':String(e.message).includes('409')?'이미 사용 중인 이름입니다.':'서버 주소와 개인 연결 키를 확인하세요. 기존 설정은 유지됩니다.')}
   finally{setBusy(false)}
  }
  return h('div',{className:'ccl'},h('style',null,css),h('header',null,h('h1',null,'CCL Workspace  /  연결 설정')),
  h('div',{className:'scroll body'},h('div',{style:{maxWidth:580,margin:'24px auto'}},
- h('h2',null,'연구실 서버 연결'),small('관리자가 제공한 HTTPS 주소 또는 이 기기의 SSH 터널 주소를 사용하세요.'),
+ h('h2',null,'연구실 서버 연결'),small('연구실에서 받은 HTTPS 주소와 대화에 표시할 이름을 입력하세요.'),
  input('url','서버 URL','https://hive.example.org',260),
  input('name','내 표시 이름','연구원 이름 또는 별칭',32),
- input('key','개인 연결 키',changed?'관리자에게 받은 키 입력':'비워 두면 기존 키 유지',512),
- small('연결 키는 이 기기의 사용자 설정 파일에 저장됩니다. 서버 변경 시 다시 입력하세요.'),
- h('div',{style:{margin:'24px 0'}},h('label',null,h('input',{type:'checkbox',checked:form.sync,onChange:e=>set({...form,sync:e.target.checked})}),' 기존 대화와 새 대화 전체 공유'),
- small('켜면 기본 프로필의 질문과 답변이 모든 연구원에게 공개됩니다. 끄더라도 이미 공유한 기록은 남습니다. 기존 Mac 브리지가 실행 중이면 이 옵션은 꺼 두세요.'),
- initial.url&&small('플러그인 동기화 · '+initial.status)),
+ (!initial.invited||initial.url)&&input('key','개인 연결 키',changed?'연구실에서 받은 개인 키':'비워 두면 기존 키 유지',600),
+ h('div',{style:{margin:'20px 0'}},small('계정 역할'),row(...['일반','관리자'].map((v,i)=>btn(v,()=>set({...form,admin:!!i,password:''}),form.admin===!!i?'on':'')))),
+ form.admin&&input('password','관리자 암호','서버에서 확인 후 권한 부여',128),
+ h('div',{className:'edit',style:{borderRadius:12,padding:16,marginBottom:16}},
+ h('b',null,'연결 이후의 새 대화는 자동 공유됩니다.'),h('p',null,'이전 대화는 직접 고른 세션만 공유합니다. 새 대화의 첫 질문에는 관련 대화와 메모리를 참고합니다.'),
+ small('기본 모델을 연구실 서버로 연결합니다. 최초 저장 후 Hermes 게이트웨이와 앱을 다시 시작하세요.'),
+ initial.url&&small('현재 상태 · '+initial.status)),
  error&&h('p',{role:'alert'},error),
- row(btn(busy?'연결 확인 중…':'연결 확인 후 저장',submit,'on',busy||!form.url.trim()||!form.name.trim()||(changed&&!form.key.trim())),initial.url&&btn('취소',close,'',busy)))))
+ row(btn(busy?'연결 확인 중…':'연결 확인 후 저장',submit,'on',busy||!form.url.trim()||!form.name.trim()||(changed&&!initial.invited&&!form.key.trim())||(form.admin&&!form.password)),initial.url&&btn('취소',close,'',busy)))))
 }
 function Workspace({ctx,revision,settings}){
  const [mode,setMode]=useState(0),[id,select]=useState(''),[point,focus]=useState(null)
@@ -90,6 +92,7 @@ function Workspace({ctx,revision,settings}){
  const [busy,lock]=useState(false),[notice,say]=useState(''),[branch,setBranch]=useState(null)
  const anchor=useRef(null)
  const post=(op,body)=>ctx.rest('/'+op,{method:'POST',body,timeoutMs:55000})
+ const history=useQuery({queryKey:['ccl',revision,'history'],queryFn:()=>post('history',{}),enabled:edit?.op==='history',retry:1,gcTime:0})
  const trash=useQuery({queryKey:['ccl',revision,'trash'],queryFn:()=>post('trash',{}),enabled:edit?.op==='trash',retry:1,gcTime:0})
  const list=useQuery({queryKey:['ccl',revision,'list'],queryFn:()=>ctx.rest('/list'),refetchInterval:10000,retry:1,gcTime:0})
  const data=list.data
@@ -112,9 +115,10 @@ function Workspace({ctx,revision,settings}){
    const out=await post(op,{id,point:seq,[op==='fact'?'body':op]:value.trim()})
    await list.refetch()
    setEdit(null)
-   if(op==='delete'||op==='restore'){
+   if(op==='share'){reset();setMode(0);open(out);say('선택한 대화를 공유했습니다.')}
+   else if(op==='delete'||op==='restore'){
     reset();setMode(0);open(op==='restore'?id:'')
-    say(op==='delete'?'내 휴지통으로 이동했습니다.':'연구실에 대화를 다시 공유했습니다.')
+    say(op==='delete'?'휴지통으로 이동했습니다.':'연구실에 대화를 다시 공유했습니다.')
    }else if(op==='branch'){
     open(out.id)
     if(out.session){setBranch(out);say('내 Chats에 새 대화를 만들었습니다.')}
@@ -133,23 +137,28 @@ function Workspace({ctx,revision,settings}){
  const children=chats.filter(c=>c.parent===id)
  return h('div',{className:'ccl'},h('style',null,css),
  h('header',{inert:edit?true:undefined},h('h1',null,'CCL Workspace'),row(...tabs.map((t,i)=>btn(t,()=>{setMode(i);reset();open('')},mode===i?'on':'plain'))),
- h('div',{style:{flex:1}}),data&&small(data.me.name),btn('연결 설정',settings),btn('내 휴지통',()=>start('trash','내 휴지통')),btn('새로고침',()=>{list.refetch();if(chat)read.refetch();if(q&&mode===0)search.refetch()})),
- list.isError&&empty('CCL 서버에 연결하지 못했습니다. 이 기기의 CCL SSH 연결을 확인하세요.'),
+ h('div',{style:{flex:1}}),data&&small(data.me.name,' · ',data.me.admin?'관리자':'일반'),btn('기존 대화 공유',()=>start('history','기존 대화 공유')),btn('연결 설정',settings),btn(data?.me.admin?'전체 휴지통':'내 휴지통',()=>start('trash','내 휴지통')),btn('새로고침',()=>{list.refetch();if(chat)read.refetch();if(q&&mode===0)search.refetch()})),
+ list.isError&&empty('CCL 서버에 연결하지 못했습니다. 서버 연결을 확인하세요.'),
  notice&&h('div',{className:'edit',role:'status'},row(notice,branch&&btn('Chats에서 이어가기',async()=>{try{await host.openSession(branch.session,{expectHistory:true,awaitHydration:true})}catch{say('Chats에서 다음 제목을 열어 주세요. '+branch.title)}}),btn('닫기',()=>say(''),'plain'))),
+ edit?.op==='history'?h('div',{className:'edit',style:{maxHeight:'55%',overflow:'auto'}},
+ row(h('b',null,'기존 대화 공유'),btn('닫기',()=>setEdit(null))),small('이 기기에서 연결 전에 시작한 미공유 대화입니다.'),
+ history.isError?empty('이 기기의 대화 목록을 불러오지 못했습니다.'):!history.data?empty('불러오는 중…'):!history.data.length?empty('공유할 이전 대화가 없습니다.'):
+ history.data.map(t=>h('div',{key:t.id,style:{marginTop:12}},row(small(date(t.ts)),t.title,btn('선택',()=>setEdit({op:'share',id:t.id,title:'연구실 전체에 공유할까요?',value:t.title})))))):
  edit?.op==='trash'?h('div',{className:'edit',style:{maxHeight:'50%',overflow:'auto'}},
- row(h('b',null,'내 휴지통'),btn('닫기',()=>setEdit(null))),
+ row(h('b',null,data?.me.admin?'전체 휴지통':'내 휴지통'),btn('닫기',()=>setEdit(null))),
  small('복원하면 연구실 전체에 원문과 연결된 메모리가 다시 표시됩니다.'),
  trash.isError?empty('휴지통을 열 수 없습니다. Hermes 게이트웨이와 CCL 연결을 확인하세요.'):!trash.data?empty('불러오는 중…'):!trash.data.length?empty('휴지통이 비어 있습니다.'):
  trash.data.map(t=>h('div',{key:t.id,style:{marginTop:10,overflowWrap:'anywhere'}},row(small(date(t.deleted)),t.title,btn('복원',()=>setEdit({op:'restore',id:t.id,title:'다시 공유할까요?',value:t.title})))))):
  edit&&h('div',{className:'edit',style:{overflowWrap:'anywhere'}},h('b',null,edit.title),
+ edit.op==='share'?h('p',null,'「'+edit.value+'」의 기존 질문과 답변, 앞으로 추가되는 메시지를 모두 공유합니다.'):
  edit.op==='delete'||edit.op==='restore'?h('p',null,'「'+edit.value+'」',edit.op==='delete'?' 대화를 연구실 목록과 검색에서 숨깁니다. 연결된 메모리도 AI가 참조하지 않습니다. 개인 Chats와 기존 분기는 유지되며, 이 대화의 새 메시지도 복원 전까지 공유되지 않습니다.':' 대화와 연결된 메모리가 다시 공유됩니다.'):
  edit.op==='branch'?h('p',null,(edit.seq+1)+'번째 메시지까지 복사합니다. 새 대화도 연구실과 공유됩니다.'):
  h('textarea',{className:'wide',autoFocus:true,value:edit.value,maxLength:({name:32,project:80,fact:2000})[edit.op],onChange:e=>setEdit({...edit,value:e.target.value})}),
- row(btn(({branch:'분기 만들기',delete:'휴지통으로 이동',restore:'복원 및 공유'})[edit.op]||'저장',submit,'on',busy||(edit.op!=='branch'&&!edit.value.trim())),btn('취소',()=>setEdit(null),'',busy))),
+ row(btn(({share:'대화 공유',branch:'분기 만들기',delete:'휴지통으로 이동',restore:'복원 및 공유'})[edit.op]||'저장',submit,'on',busy||(edit.op!=='branch'&&!edit.value.trim())),btn('취소',()=>setEdit(null),'',busy))),
  h('div',{inert:edit?true:undefined,className:'grid '+(chat?'detail':'browse')},
  h('aside',null,h('div',{className:'filters'},
  h('input',field('text',{type:'search',placeholder:mode?'내용 검색':'제목 및 대화 내용 검색',className:'wide',maxLength:120})),
- menu('name','전체 연구원',entries.map(c=>c.name)),menu('project','전체 프로젝트',entries.map(c=>c.project).filter(Boolean)),
+ menu('name','작성자 전체',entries.map(c=>c.name)),menu('project','전체 프로젝트',entries.map(c=>c.project).filter(Boolean)),
  h('input',field('date',{type:'date',title:'작성일',className:'wide'})),
  h('div',{className:'wide'},row(small(filtered.length+'건'),btn('필터 초기화',reset,'plain'),q&&mode===0&&search.isError&&small('본문 검색 실패')))),
  h('div',{className:'scroll',style:{padding:'0 10px 12px'}},!data?empty('불러오는 중…'):!filtered.length?empty('표시할 항목이 없습니다.'):
@@ -158,7 +167,7 @@ function Workspace({ctx,revision,settings}){
  h('main',null,!chat?h('div',{style:{margin:'auto',textAlign:'center',padding:32}},h('h2',null,tabs[mode]),h('p',null,['연구실 대화를 선택해 읽거나 원하는 시점에서 내 대화로 이어가세요.','공유한 지식을 선택하면 근거가 된 메시지가 열립니다.','질문할 때 모델에 제공된 참고 자료와 원문을 확인하세요.'][mode]),small('원문은 읽기 전용입니다. 분기한 대화도 연구실에 공유됩니다.')):h('header',null,
  btn('‹ 목록',()=>open(''),'back'),h('div',{style:{flex:1}},h('h2',null,chat.title),small(chat.name,' · ',chat.project,' · ',date(chat.started),' · 원문 읽기 전용')),
  chat.uid===data.me.id&&btn('프로젝트 변경',()=>start('project','프로젝트 이름',chat.project)),
- chat.uid===data.me.id&&btn('대화 삭제',()=>start('delete','공유 대화를 삭제할까요?',chat.title),'danger'),
+ (chat.uid===data.me.id||data.me.admin)&&btn('대화 삭제',()=>start('delete','공유 대화를 삭제할까요?',chat.title),'danger'),
  parent&&btn('원본 보기 ↗',()=>open(parent.id,chat.point))),
  chat&&h('div',{key:id,className:'scroll body'},children.map(c=>h('div',{key:c.id},btn('파생 대화 · '+c.title,()=>open(c.id),'plain'))),
  read.isError?empty('원문을 불러오지 못했습니다.'):!read.data?empty('불러오는 중…'):read.data.map(m=>h('article',{key:m.seq,className:m.seq===point?'focus':'',ref:m.seq===point?anchor:null},
