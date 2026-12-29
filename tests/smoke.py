@@ -124,6 +124,32 @@ with tempfile.TemporaryDirectory() as t:
             next(x for x in api.history(api.load()) if x["id"] == "old")["state"]
             == "shared"
         )
+    import runpy
+
+    hook = runpy.run_path(str(profile / "plugins/ccl-workspace/__init__.py"))[
+        "on_delete"
+    ]
+    hook("old", "archive")
+    with patch.object(api, "request") as send:
+        api.flush_deletions(api.load())
+        send.assert_not_called()
+    hook("old", "delete", ["old", "unknown"])
+    local = api.load()
+    with patch.object(api, "request", side_effect=OSError):
+        try:
+            api.flush_deletions(local)
+        except OSError:
+            pass
+        else:
+            raise AssertionError
+    with patch.object(api, "request", return_value=remote) as send:
+        api.flush_deletions(dict(local, uid="different"))
+        send.assert_not_called()
+        api.flush_deletions(local)
+        send.assert_called_with("delete", dict(id="cid"), local)
+        send.reset_mock()
+        api.flush_deletions(local)
+        send.assert_not_called()
     api.relay.shutdown()
     api.relay.server_close()
 print("Install and settings OK")

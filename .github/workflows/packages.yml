@@ -43,7 +43,7 @@ jobs:
       - if: runner.os == 'Windows'
         run: |
           python -m pip install pyinstaller
-          python -m PyInstaller --onefile --name Install-Hive --distpath build --workpath temp --collect-all ruamel.yaml --add-data "plugin/install.py:." --add-data "plugin/plugin.js:." --add-data "plugin/dashboard/manifest.json:dashboard" --add-data "plugin/dashboard/plugin_api.py:dashboard" plugin/windows.py
+          python -m PyInstaller --onefile --name Install-Hive --distpath build --workpath temp --collect-all ruamel.yaml --add-data "plugin/install.py:." --add-data "plugin/hook.py:." --add-data "plugin/plugin.js:." --add-data "plugin/dashboard/manifest.json:dashboard" --add-data "plugin/dashboard/plugin_api.py:dashboard" plugin/windows.py
           $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'hive-profile'
           $env:HERMES_HOME = Join-Path $env:USERPROFILE ".hermes"
           New-Item -ItemType Directory -Path "$env:USERPROFILE\.hermes" -Force

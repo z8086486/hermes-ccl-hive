@@ -93,8 +93,8 @@ function Workspace({ctx,revision,settings}){
  const anchor=useRef(null)
  const post=(op,body)=>ctx.rest('/'+op,{method:'POST',body,timeoutMs:55000})
  const history=useQuery({queryKey:['ccl',revision,'history'],queryFn:()=>post('history',{}),enabled:edit?.op==='history',refetchInterval:10000,retry:1,gcTime:0})
- const trash=useQuery({queryKey:['ccl',revision,'trash'],queryFn:()=>post('trash',{}),enabled:edit?.op==='trash',retry:1,gcTime:0})
- const list=useQuery({queryKey:['ccl',revision,'list'],queryFn:()=>ctx.rest('/list'),refetchInterval:10000,retry:1,gcTime:0})
+ const trash=useQuery({queryKey:['ccl',revision,'trash'],queryFn:()=>post('trash',{}),enabled:edit?.op==='trash',refetchInterval:3000,retry:1,gcTime:0})
+ const list=useQuery({queryKey:['ccl',revision,'list'],queryFn:()=>ctx.rest('/list'),refetchInterval:3000,retry:1,gcTime:0})
  const data=list.data
  const named=s=>s.name?.trim()||(s.uid===data?.me.id?'나':'이름 미등록')
  const chats=(data?.chats||[]).map(c=>({...c,name:named(c)})),chat=chats.find(c=>c.id===id)
@@ -112,10 +112,11 @@ function Workspace({ctx,revision,settings}){
   lock(true)
   try{
    const {op,id,seq,value}=edit
-   const out=await post(op,{id,point:seq,[op==='fact'?'body':op]:value.trim()})
+   const out=await post(op,op==="purge"?{id,confirm:id}:{id,point:seq,[op==='fact'?'body':op]:value.trim()})
    await list.refetch()
    setEdit(null)
-   if(op==='share'){reset();setMode(0);open(out);say('선택한 대화를 공유했습니다.')}
+   if(op==='purge'){reset();open('');say('공유 대화와 연결된 메모리를 완전히 삭제했습니다.')}
+   else if(op==='share'){reset();setMode(0);open(out);say('선택한 대화를 공유했습니다.')}
    else if(op==='delete'||op==='restore'){
     reset();setMode(0);open(op==='restore'?id:'')
     say(op==='delete'?'휴지통으로 이동했습니다.':'연구실에 대화를 다시 공유했습니다.')
@@ -146,22 +147,23 @@ function Workspace({ctx,revision,settings}){
  history.isError?empty('공유 상태를 확인하지 못했습니다. 서버 연결을 확인하고 새로고침하세요.'):!history.data?empty('불러오는 중…'):!history.data.length?empty('이 기기의 기본 프로필에 저장된 대화가 없습니다.'):
  history.data.map(t=>h('div',{key:t.id,style:{padding:'12px 0',borderTop:'1px solid var(--line)',marginTop:6}},
  row(h('div',{style:{flex:'1 1 180px',overflowWrap:'anywhere'}},t.title,small(date(t.ts))),
- h('b',null,({private:'미공유',shared:'공유 중',deleted:'삭제됨',restricted:'관리자 삭제',pending:'동기화 대기',empty:'빈 대화'})[t.state]||'업데이트 필요'),
+ h('b',null,({private:'미공유',shared:'공유 중',deleted:'삭제됨',purged:'완전 삭제됨',restricted:'관리자 삭제',pending:'동기화 대기',empty:'빈 대화'})[t.state]||'업데이트 필요'),
  t.state==='private'?btn('공유하기',()=>setEdit({op:'share',id:t.id,title:'연구실 전체에 공유할까요?',value:t.title}),'on'):
  t.state==='shared'?btn('공유 대화 보기',()=>{reset();setMode(0);list.refetch();open(t.cid)}):
  t.state==='deleted'?btn('복원하기',()=>setEdit({op:'restore',id:t.cid,title:'다시 공유할까요?',value:t.title})):
- small(({restricted:'관리자만 복원할 수 있습니다.',empty:'공유할 질문이나 답변이 없습니다.',pending:'자동 공유 상태를 확인 중입니다.'})[t.state]||'게이트웨이를 재시작하세요.'))))):
+ small(({purged:'이 세션은 다시 공유되지 않습니다.',restricted:'관리자만 복원할 수 있습니다.',empty:'공유할 질문이나 답변이 없습니다.',pending:'자동 공유 상태를 확인 중입니다.'})[t.state]||'게이트웨이를 재시작하세요.'))))):
  edit?.op==='trash'?h('div',{className:'edit',style:{maxHeight:'50%',overflow:'auto'}},
  row(h('b',null,data?.me.admin?'전체 휴지통':'내 휴지통'),btn('닫기',()=>setEdit(null))),
- small('복원하면 연구실 전체에 원문과 연결된 메모리가 다시 표시됩니다.'),
+ small('개인 Chats에서 삭제한 대화도 이곳으로 이동합니다. 복원하면 CCL에만 다시 공유됩니다.'),
  trash.isError?empty('휴지통을 열 수 없습니다. Hermes 게이트웨이와 CCL 연결을 확인하세요.'):!trash.data?empty('불러오는 중…'):!trash.data.length?empty('휴지통이 비어 있습니다.'):
- trash.data.map(t=>h('div',{key:t.id,style:{marginTop:10,overflowWrap:'anywhere'}},row(small(date(t.deleted)),t.title,btn('복원',()=>setEdit({op:'restore',id:t.id,title:'다시 공유할까요?',value:t.title})))))):
+ trash.data.map(t=>h('div',{key:t.id,style:{marginTop:10,overflowWrap:'anywhere'}},row(small(date(t.deleted)),t.title,btn('복원',()=>setEdit({op:'restore',id:t.id,title:'다시 공유할까요?',value:t.title})),data?.me.admin&&btn('완전 삭제',()=>setEdit({op:'purge',id:t.id,title:'공유 대화를 영구 삭제할까요?',value:t.title}),'danger'))))):
  edit&&h('div',{className:'edit',style:{overflowWrap:'anywhere'}},h('b',null,edit.title),
+ edit.op==='purge'?h('p',null,'「'+edit.value+'」의 공유 기록과 연결된 메모리 및 참고 내역을 삭제합니다. 복원하거나 같은 세션을 다시 공유할 수 없습니다. 개인 Chats와 이미 생성된 분기는 유지됩니다.'):
  edit.op==='share'?h('p',null,'「'+edit.value+'」의 기존 질문과 답변, 앞으로 추가되는 메시지를 모두 공유합니다.'):
  edit.op==='delete'||edit.op==='restore'?h('p',null,'「'+edit.value+'」',edit.op==='delete'?' 대화를 연구실 목록과 검색에서 숨깁니다. 연결된 메모리도 AI가 참조하지 않습니다. 개인 Chats와 기존 분기는 유지되며, 이 대화의 새 메시지도 복원 전까지 공유되지 않습니다.':' 대화와 연결된 메모리가 다시 공유됩니다.'):
  edit.op==='branch'?h('p',null,(edit.seq+1)+'번째 메시지까지 복사합니다. 새 대화도 연구실과 공유됩니다.'):
  h('textarea',{className:'wide',autoFocus:true,value:edit.value,maxLength:({name:32,project:80,fact:2000})[edit.op],onChange:e=>setEdit({...edit,value:e.target.value})}),
- row(btn(({share:'대화 공유',branch:'분기 만들기',delete:'휴지통으로 이동',restore:'복원 및 공유'})[edit.op]||'저장',submit,'on',busy||(edit.op!=='branch'&&!edit.value.trim())),btn('취소',()=>setEdit(null),'',busy))),
+ row(btn(({purge:'영구 삭제',share:'대화 공유',branch:'분기 만들기',delete:'휴지통으로 이동',restore:'복원 및 공유'})[edit.op]||'저장',submit,edit.op==='purge'?'danger':'on',busy||(edit.op!=='branch'&&!edit.value.trim())),btn('취소',()=>setEdit(null),'',busy))),
  h('div',{inert:edit?true:undefined,className:'grid '+(chat?'detail':'browse')},
  h('aside',null,h('div',{className:'filters'},
  h('input',field('text',{type:'search',placeholder:mode?'내용 검색':'제목 및 대화 내용 검색',className:'wide',maxLength:120})),

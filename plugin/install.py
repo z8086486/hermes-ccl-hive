@@ -39,6 +39,11 @@ for file in ["manifest.json", "plugin_api.py"]:
         home / "plugins" / name / "dashboard" / file,
         (source / "dashboard" / file).read_bytes(),
     )
+write(home / "plugins" / name / "__init__.py", (source / "hook.py").read_bytes())
+write(
+    home / "plugins" / name / "plugin.yaml",
+    b"name: ccl-workspace\nversion: 1.3.2\ndescription: CCL Workspace session lifecycle\nprovides_hooks: [on_session_delete]\n",
+)
 if name not in (plugins.get("enabled") or []):
     if not plugins.get("enabled"):
         plugins["enabled"] = []

@@ -9,6 +9,7 @@ files = [
     "plugin/dashboard/plugin_api.py",
     "plugin/dashboard/manifest.json",
     "plugin/install.py",
+    "plugin/hook.py",
     "README.md",
     "assets/hive.png",
     "assets/connect.png",

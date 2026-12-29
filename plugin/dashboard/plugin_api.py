@@ -213,6 +213,7 @@ def action(op: str, body: dict, response: Response):
         "project",
         "delete",
         "restore",
+        "purge",
         "trash",
     }:
         raise HTTPException(404)
@@ -265,6 +266,7 @@ def history(cfg):
             return []
         remote = request("list", cfg=cfg)
         mine = {x["local"]: x["id"] for x in remote["mine"]}
+        purged = set(remote.get("purged", []))
         live = {x["id"] for x in remote["chats"]}
         restorable = (
             {x["id"] for x in request("trash", {}, cfg)}
@@ -274,7 +276,9 @@ def history(cfg):
         items = []
         for sid, title, ts in sessions:
             cid = mine.get(sid)
-            if cid in live:
+            if sid in purged:
+                state = "purged"
+            elif cid in live:
                 state = "shared"
             elif cid in restorable:
                 state = "deleted"
@@ -346,24 +350,47 @@ def sync_once(cfg, seen, only=None):
         raise HTTPException(404)
 
 
+def flush_deletions(cfg):
+    scope = hashlib.sha256((cfg["url"] + "\n" + cfg["uid"]).encode()).hexdigest()
+    queue = folder / "deletions" / scope
+    pending = list(queue.glob("*.json"))
+    if not pending:
+        return
+    # Match only the current account's live chats. Never send private session IDs.
+    remote = request("list", cfg=cfg)
+    live = {x["id"] for x in remote["chats"]}
+    mine = {x["local"]: x["id"] for x in remote["mine"] if x["id"] in live}
+    for path in pending:
+        for sid in json.loads(path.read_text(encoding="utf8")):
+            cid = mine.pop(sid, None)
+            if cid:
+                request("delete", dict(id=cid), cfg)
+        path.unlink(missing_ok=True)
+
+
 def worker():
     global status
     last = None
     seen = {}
+    next_scan = 0
     while True:
         try:
             cfg = load()
             if cfg != last:
                 seen.clear()
                 last = cfg
+                next_scan = 0
             if cfg.get("sync") and "since" in cfg:
-                sync_once(cfg, seen)
+                flush_deletions(cfg)
+                if time.monotonic() >= next_scan:
+                    sync_once(cfg, seen)
+                    next_scan = time.monotonic() + 10
                 status = "동기화 정상"
             else:
                 status = "꺼짐"
         except Exception:
             status = "동기화 실패"
-        wake.wait(10)
+        wake.wait(1)
         wake.clear()
 
 
